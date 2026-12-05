@@ -41,4 +41,5 @@ ENV PORT=8000
 EXPOSE 8000
 HEALTHCHECK --interval=15s --timeout=5s --retries=8 CMD python -c "import os,urllib.request as u; u.urlopen('http://127.0.0.1:%s/healthz' % os.environ['PORT'], timeout=4)"
 # Schema first (Alembic), then the API. A separate worker service runs:  python -m app.worker
-CMD ["sh", "-c", "alembic upgrade head && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]
+# The echo lines mark each stage in the host's log; `timeout 300` turns a migration that hangs on a dropped connection into a visible failure the host restarts.
+CMD ["sh", "-c", "echo 'startup: applying database migrations' && timeout 300 alembic upgrade head && echo 'startup: migrations done' && exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT} --proxy-headers --forwarded-allow-ips='*'"]

@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import time
 from collections.abc import AsyncIterator
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
@@ -20,8 +23,34 @@ def get_engine():
         cfg = get_settings()
         _engine = create_async_engine(
             cfg.database_url, pool_pre_ping=True, pool_size=cfg.db_pool_size, max_overflow=cfg.db_max_overflow, pool_recycle=1800,
+            # A connection that is silently dropped must become an error after 20 s, not an endless wait (a deploy once sat 13 minutes at start-up).
+            connect_args={"timeout": 20},
         )
     return _engine
+
+
+CONNECT_ATTEMPTS = 4
+
+
+async def wait_for_database() -> None:
+    """Make sure the database answers before the API starts, trying a few times and saying why each try failed. After the last try the error is raised, so the host
+    restarts the service and the log shows the reason (instead of a silent hang at 'Waiting for application startup')."""
+    from sqlalchemy import text
+
+    log = logging.getLogger("pramaan.startup")
+    started = time.monotonic()
+    for attempt in range(1, CONNECT_ATTEMPTS + 1):
+        try:
+            async with get_engine().connect() as conn:
+                await conn.execute(text("SELECT 1"))
+            log.warning("startup: database ready after %.1f s", time.monotonic() - started)
+            return
+        except Exception as exc:  # noqa: BLE001
+            log.warning("startup: database connection attempt %d/%d failed after %.1f s (%s: %s)", attempt, CONNECT_ATTEMPTS,
+                        time.monotonic() - started, type(exc).__name__, " ".join(str(exc).split())[:160])
+            if attempt == CONNECT_ATTEMPTS:
+                raise
+            await asyncio.sleep(3 * attempt)
 
 
 def get_sessionmaker() -> async_sessionmaker[AsyncSession]:
@@ -61,6 +90,8 @@ async def init_db() -> None:
     from app.public_views import VIEW_SQL
 
     if not get_settings().is_local:
+        logging.getLogger("pramaan.startup").warning("startup: connecting to the database")
+        await wait_for_database()
         if get_settings().auto_migrate:
             await migrate()
         async with get_engine().connect() as conn:

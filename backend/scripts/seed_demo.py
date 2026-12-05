@@ -17,7 +17,7 @@ from app.core.security import hash_password  # noqa: E402
 from app.db import dispose_engine, get_sessionmaker, init_db  # noqa: E402
 from app.domain import pick_photo  # noqa: E402
 from app.models import Claim, Consent, Evidence, Profile, User  # noqa: E402
-from app.services.certificates import issue_certificate  # noqa: E402
+from app.services.certificates import CertificateError, issue_certificate  # noqa: E402
 from app.services.directory import rebuild_graph, reindex_all  # noqa: E402
 
 # Fictional institutions (shared between people → real edges in the network)
@@ -149,19 +149,27 @@ PEOPLE = [
 ]
 
 
+# `--no-admin`: seed only the fictional people. Use it for ANY deployed database: the demo admin has a publicly known password.
+WITH_ADMIN = "--no-admin" not in sys.argv
+
+
 async def main() -> None:
     await init_db()
     async with get_sessionmaker()() as s:
-        if (await s.execute(select(Profile).where(Profile.is_demo.is_(True)).limit(1))).scalar_one_or_none():
+        # Safe to re-run: people already seeded are skipped, so an interrupted run simply carries on.
+        existing = set((await s.execute(select(Profile.slug).where(Profile.is_demo.is_(True)))).scalars().all())
+        if len(existing) >= len(PEOPLE):
             print("Demo data already present — nothing to do.")
             await dispose_engine()
             return
 
-        if (await s.execute(select(User).where(User.email == "admin@pramaan.demo"))).scalar_one_or_none() is None:
+        if WITH_ADMIN and (await s.execute(select(User).where(User.email == "admin@pramaan.demo"))).scalar_one_or_none() is None:
             s.add(User(email="admin@pramaan.demo", name="Demo Admin", role="admin", password_hash=hash_password("pramaan-demo-1")))
 
         for i, (name, sector, state, city, headline, insts, bio, claims) in enumerate(PEOPLE):
             slug = "demo-" + "".join(c if c.isalnum() else "-" for c in name.lower()).strip("-")[:50]
+            if slug in existing:
+                continue
             p = Profile(
                 slug=slug, full_name=name, headline=headline, sector=sector, state=state, city=city, bio=bio,
                 institutions=insts, languages=["English"], status="approved", is_demo=True,
@@ -175,7 +183,16 @@ async def main() -> None:
             s.add(p)
             await s.flush()
             s.add(Consent(profile_id=p.id, kind="public_listing", granted=True, text="Fictional demo profile."))
-            cert = await issue_certificate(s, p)
+            # Save the profile first: the certificate-art run is logged in its OWN database session, which cannot see an unsaved profile
+            # (without this the seed failed with a foreign-key error on agent_runs).
+            await s.commit()
+            try:
+                cert = await issue_certificate(s, p)
+            except CertificateError:
+                # Invariant I-8: a "document" label needs a real uploaded document behind it, and demo people have none. They are listed without a certificate
+                # rather than being given fabricated evidence to satisfy the rule.
+                print(f"  no certificate for {name}: none of the claims is backed by evidence")
+                continue
             cert.photo_id = pick_photo(p.sector, cert.digest)
 
         await s.flush()
@@ -183,7 +200,10 @@ async def main() -> None:
         e = await rebuild_graph(s)
         await s.commit()
         print(f"Seeded {len(PEOPLE)} fictional profiles + certificates; indexed {n}, {e} relationships.")
-        print("Demo admin: admin@pramaan.demo / pramaan-demo-1  (change before any real deployment)")
+        if WITH_ADMIN:
+            print("Demo admin: admin@pramaan.demo / pramaan-demo-1  (LOCAL USE ONLY: never create it in a deployed database)")
+        else:
+            print("No demo admin account was created (--no-admin).")
     await dispose_engine()
 
 
